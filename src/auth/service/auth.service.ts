@@ -3,6 +3,8 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { firstValueFrom, timeout } from 'rxjs';
 import { serviceConfig } from '../../config/gateway.config';
+import { RegisterDto } from '../dtos/register.dto';
+import { LoginDto } from '../dtos/login.dto';
 
 export interface UserSession {
   valid: boolean;
@@ -16,6 +18,17 @@ export interface UserSession {
   } | null;
 }
 
+export interface AuthResponse {
+  access_token: string;
+  user: {
+    id: string;
+    email: string;
+    firstName: string;
+    lastName: string;
+    role: string;
+  };
+}
+
 @Injectable()
 export class AuthService {
   constructor(
@@ -23,7 +36,7 @@ export class AuthService {
     private readonly httpService: HttpService,
   ) {}
 
-  validateJwtToken(token: string): Promise<any> {
+  validateJwtToken(token: string): Promise<AuthResponse> {
     try {
       return this.jwtService.verify(token);
     } catch (error) {
@@ -44,7 +57,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid session token');
     }
   }
-  async login(loginDto: {email: string; password: string}) {
+  async login(loginDto: LoginDto): Promise<AuthResponse> {
     try {
         const {data}= await firstValueFrom(
             this.httpService.post(
@@ -58,7 +71,7 @@ export class AuthService {
         throw new UnauthorizedException('Invalid login credentials');
     }
   }
-  async register(registerDto: any) {
+  async register(registerDto: RegisterDto): Promise<AuthResponse> {
      try {
         const {data}= await firstValueFrom(
             this.httpService.post(
