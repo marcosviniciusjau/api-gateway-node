@@ -2,6 +2,9 @@ import { HttpService } from '@nestjs/axios';
 import { Injectable, Logger } from '@nestjs/common';
 import { serviceConfig } from '../../config/gateway.config';
 import { firstValueFrom } from 'rxjs';
+import { CircuitBreakerService } from '../../common/circuit-breaker/circuit-breaker.service';
+import { CacheFallbackService } from '../../common/circuit-breaker/fallback/cache.fallback';
+import { DefaultFallbackService } from '../../common/circuit-breaker/fallback/default.fallback';
 interface UserInfo {
   userId: string;
   email: string;
@@ -13,6 +16,10 @@ type HttpMethod = 'get' | 'post' | 'put' | 'patch' | 'delete';
 @Injectable()
 export class ProxyService {
   private readonly logger = new Logger(ProxyService.name);
+  private readonly circuitBreakerService: CircuitBreakerService;
+  private readonly cacheFallbackService: CacheFallbackService;
+  private readonly defaultFallbackService: DefaultFallbackService;
+
   constructor(private readonly httpService: HttpService) {}
 
   async proxyRequest(
@@ -25,32 +32,43 @@ export class ProxyService {
   ) {
     const service = serviceConfig[serviceName];
     const url = `${service.url}${path}`;
-    
-    try {
-      const enhancedHeaders = {
-        ...headers,
-        'x-user-id': userInfo?.userId,
-        'x-user-email': userInfo?.email,
-        'x-user-role': userInfo?.role,
-      };
 
-      const response = await firstValueFrom(
-        this.httpService.request({
-          method: method.toLowerCase() as HttpMethod,
-          url,
-          data,
-          headers: enhancedHeaders,
-          timeout: service.timeout,
-        }),
-      );
+    this.logger.log(`Proxying ${method} request to ${serviceName}: ${url}`);
 
-      return response;
-    } catch (error) {
-      this.logger.error(
-        `Error proxying ${method} request to ${serviceName}: ${url}`,
-      );
-      throw error;
-    }
+    const fallback = this.createServiceFallback(serviceName, method, path);
+
+    return this.circuitBreakerService.executeWithCircuitBreaker(
+      async () => {
+        const enhancedHeaders = {
+          ...headers,
+          'x-user-id': userInfo?.userId,
+          'x-user-email': userInfo?.email,
+          'x-user-role': userInfo?.role,
+        };
+
+        const response = await firstValueFrom(
+          this.httpService.request({
+            method: method.toLowerCase() as HttpMethod,
+            url,
+            data,
+            headers: enhancedHeaders,
+            timeout: service.timeout,
+          }),
+        );
+
+        if (method.toLowerCase() === 'get') {
+          this.cacheFallbackService.setCachedData(
+            `${serviceName}-${path}`,
+            response.data,
+          );
+        }
+
+        return response.data;
+      },
+      fallback,
+      `proxy-${serviceName}`,
+      { failureThreshold: 3, timeout: 30000, resetTimeout: 30000 },
+    );
   }
 
   async getServiceHealth(serviceName: keyof typeof serviceConfig) {
@@ -69,6 +87,49 @@ export class ProxyService {
         status: 'unhealthy',
         error: error instanceof Error ? error.message : String(error),
       };
+    }
+  }
+
+  private createServiceFallback(
+    serviceName: keyof typeof serviceConfig,
+    method: string,
+    path: string,
+  ) {
+    switch (serviceName) {
+      case 'users':
+        if (path.includes('/auth/login')) {
+          return this.defaultFallbackService.createErrorFallback(
+            'users',
+            'Authentication service unavailable',
+          );
+        }
+        return this.defaultFallbackService.createErrorFallback(
+          'users',
+          'User service unavailable',
+        );
+      case 'products':
+        if (method.toLowerCase() === 'get') {
+          return this.cacheFallbackService.createCacheFallback(
+            `products-${path}`,
+            { products: [], total: 0, page: 1, limit: 10 },
+          );
+        }
+
+        return this.defaultFallbackService.createErrorFallback(
+          'products',
+          'Product service unavailable',
+        );
+      case 'checkout':
+      case 'payments':
+        return this.defaultFallbackService.createErrorFallback(
+          serviceName,
+          `${serviceName} service unavailable`,
+        );
+      default:
+        return this.defaultFallbackService.createErrorFallback(
+          serviceName,
+          'Service unavailable',
+        );
     }
   }
 }
